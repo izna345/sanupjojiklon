@@ -1,8 +1,8 @@
 import json
+import re
 import zipfile
 import xml.etree.ElementTree as ET
 import numpy as np
-import pandas as pd
 
 CURRENT_STATE = {
     "codes": [],
@@ -15,36 +15,154 @@ CURRENT_STATE = {
     "va_coeff": None    # 부가가치계수 벡터
 }
 
-def load_workbook_sheets(filepath):
-    sheets = []
-    with zipfile.ZipFile(filepath, 'r') as zf:
-        xml_content = zf.read('xl/workbook.xml')
-        root = ET.fromstring(xml_content)
-        for elem in root.iter():
-            if elem.tag.endswith('sheet'):
-                name = elem.attrib.get('name')
-                if name and not name.startswith('_'):
-                    sheets.append(name)
-    return json.dumps({"sheets": sheets})
-    
-def parse_io_sheet(filepath, sheet_name):
-    df_raw = pd.read_excel(filepath, sheet_name=sheet_name, header=None)
+NS = {
+    "main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "pkg": "http://schemas.openxmlformats.org/package/2006/relationships"
+}
 
-    # 단위 텍스트 자동 탐지 (상단 10행 내 '단위' 포함 셀)
+def _col_to_idx(col_str):
+    idx = 0
+    for ch in col_str:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+def _get_sheet_path_map(zf):
+    wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+    rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+
+    rid_to_target = {}
+    for rel in rels_root.findall("pkg:Relationship", NS):
+        rid = rel.attrib.get("Id")
+        target = rel.attrib.get("Target", "").lstrip("/")
+        if not target.startswith("xl/"):
+            target = "xl/" + target
+        rid_to_target[rid] = target
+
+    sheet_map = {}
+    for sh in wb_root.findall(".//main:sheet", NS):
+        name = sh.attrib.get("name")
+        rid = sh.attrib.get(f"{{{NS['r']}}}id")
+        if name and rid in rid_to_target:
+            sheet_map[name] = rid_to_target[rid]
+    return sheet_map
+
+def _get_shared_strings(zf):
+    strings = []
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return strings
+    root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    for si in root.findall("main:si", NS):
+        parts = []
+        for t in si.iter(f"{{{NS['main']}}}t"):
+            if t.text:
+                parts.append(t.text)
+        strings.append("".join(parts))
+    return strings
+
+def _read_sheet_grid(zf, sheet_path, shared_strings):
+    root = ET.fromstring(zf.read(sheet_path))
+    rows_dict = {}
+    max_col = 0
+
+    for row_elem in root.findall(".//main:row", NS):
+        r_attr = row_elem.attrib.get("r")
+        r_idx = int(r_attr) - 1 if r_attr and r_attr.isdigit() else len(rows_dict)
+        row_cells = {}
+
+        for c_elem in row_elem.findall("main:c", NS):
+            ref = c_elem.attrib.get("r", "")
+            m = re.match(r"^([A-Z]+)(\d+)$", ref)
+            c_idx = _col_to_idx(m.group(1)) if m else len(row_cells)
+
+            t_attr = c_elem.attrib.get("t")
+            val = ""
+
+            if t_attr == "inlineStr":
+                parts = [t.text for t in c_elem.iter(f"{{{NS['main']}}}t") if t.text]
+                val = "".join(parts)
+            else:
+                v_elem = c_elem.find("main:v", NS)
+                if v_elem is not None and v_elem.text is not None:
+                    raw_v = v_elem.text
+                    if t_attr == "s":
+                        s_idx = int(raw_v)
+                        val = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else raw_v
+                    elif t_attr == "b":
+                        val = "TRUE" if raw_v == "1" else "FALSE"
+                    else:
+                        try:
+                            val = float(raw_v)
+                        except ValueError:
+                            val = raw_v
+
+            row_cells[c_idx] = val
+            if c_idx + 1 > max_col:
+                max_col = c_idx + 1
+
+        rows_dict[r_idx] = row_cells
+
+    if not rows_dict:
+        return []
+
+    max_row = max(rows_dict.keys()) + 1
+    grid = []
+    for r in range(max_row):
+        c_map = rows_dict.get(r, {})
+        grid.append([c_map.get(c, "") for c in range(max_col)])
+    return grid
+
+def _to_float(val):
+    if isinstance(val, (int, float)):
+        return 0.0 if np.isnan(val) else float(val)
+    if val is None or str(val).strip() in ("", "-", "nan", "None"):
+        return 0.0
+    cleaned = str(val).replace(",", "").strip()
+    try:
+        num = float(cleaned)
+        return 0.0 if np.isnan(num) else num
+    except ValueError:
+        return 0.0
+
+def load_workbook_sheets(filepath):
+    with zipfile.ZipFile(filepath, "r") as zf:
+        sheet_map = _get_sheet_path_map(zf)
+        sheets = [s for s in sheet_map.keys() if not s.startswith("_")]
+    return json.dumps({"sheets": sheets})
+
+def parse_io_sheet(filepath, sheet_name):
+    with zipfile.ZipFile(filepath, "r") as zf:
+        sheet_map = _get_sheet_path_map(zf)
+        if sheet_name not in sheet_map:
+            raise ValueError(f"시트를 찾을 수 없습니다: {sheet_name}")
+        shared_strings = _get_shared_strings(zf)
+        grid = _read_sheet_grid(zf, sheet_map[sheet_name], shared_strings)
+
+    if not grid:
+        raise ValueError("시트에 데이터가 없습니다.")
+
+    num_rows = len(grid)
+    num_cols = max(len(r) for r in grid)
+    for r in grid:
+        if len(r) < num_cols:
+            r.extend([""] * (num_cols - len(r)))
+
+    # 단위 텍스트 자동 탐지
     unit_note = "십억 원 (명목)"
-    for r in range(min(10, len(df_raw))):
-        for c in range(min(10, df_raw.shape[1])):
-            val = str(df_raw.iat[r, c])
-            if "단위" in val:
-                unit_note = val.strip()
+    for r in range(min(10, num_rows)):
+        for c in range(min(10, num_cols)):
+            s = str(grid[r][c])
+            if "단위" in s:
+                unit_note = s.strip()
                 break
 
-    # '총산출액' 또는 '총투입액' 행/열 위치 동적 탐색
+    # 헤더 행 및 코드/부문명 열 탐색
     header_row = None
     code_col = 0
     name_col = 1
-    for r in range(min(20, len(df_raw))):
-        row_strs = [str(x).replace(" ", "") for x in df_raw.iloc[r].tolist()]
+    for r in range(min(25, num_rows)):
+        row_strs = [str(x).replace(" ", "") for x in grid[r]]
         if any("부문명" in s or "상품분류" in s or "산업분류" in s for s in row_strs):
             header_row = r
             for idx, s in enumerate(row_strs):
@@ -57,25 +175,18 @@ def parse_io_sheet(filepath, sheet_name):
     if header_row is None:
         header_row = 4
 
-    # 중간수요계 / 총산출액 열 찾기
-    headers = [str(x).replace(" ", "") for x in df_raw.iloc[header_row].tolist()]
-    inter_demand_col = None
+    headers = [str(x).replace(" ", "") for x in grid[header_row]]
     total_output_col = None
     for idx, h in enumerate(headers):
-        if "중간수요계" in h:
-            inter_demand_col = idx
-        elif "총산출액" in h or "총공급" in h:
+        if "총산출액" in h or "총공급" in h:
             total_output_col = idx
 
-    # 데이터 행 추출 (중간투입계 이전까지)
-    codes, names = [], []
-    data_rows = []
+    codes, names, data_rows = [], [], []
     inter_input_row = None
-    va_total_row = None
 
-    for r in range(header_row + 1, len(df_raw)):
-        c_val = str(df_raw.iat[r, code_col]).strip()
-        n_val = str(df_raw.iat[r, name_col]).strip()
+    for r in range(header_row + 1, num_rows):
+        c_val = str(grid[r][code_col]).strip()
+        n_val = str(grid[r][name_col]).strip()
         clean_n = n_val.replace(" ", "")
 
         if "중간투입계" in clean_n:
@@ -88,35 +199,32 @@ def parse_io_sheet(filepath, sheet_name):
         data_rows.append(r)
 
     n = len(data_rows)
+    if n == 0:
+        raise ValueError("분석할 산업 부문 행을 찾지 못했습니다. 엑셀 시트 헤더 형식을 확인해 주세요.")
+
     start_col = name_col + 1
     Z = np.zeros((n, n), dtype=float)
-
     for i, r_idx in enumerate(data_rows):
         for j in range(n):
-            val = pd.to_numeric(df_raw.iat[r_idx, start_col + j], errors='coerce')
-            Z[i, j] = 0.0 if np.isnan(val) else float(val)
+            col_i = start_col + j
+            if col_i < num_cols:
+                Z[i, j] = _to_float(grid[r_idx][col_i])
 
-    # 총산출액 벡터 X 추출
-    if total_output_col is not None:
-        X = np.array([
-            float(pd.to_numeric(df_raw.iat[r_idx, total_output_col], errors='coerce') or 0.0)
-            for r_idx in data_rows
-        ])
+    if total_output_col is not None and total_output_col < num_cols:
+        X = np.array([_to_float(grid[r_idx][total_output_col]) for r_idx in data_rows], dtype=float)
     else:
         X = Z.sum(axis=1) * 1.5
 
-    # 중간투입계 및 부가가치계 추출
     if inter_input_row is not None:
         inter_inputs = np.array([
-            float(pd.to_numeric(df_raw.iat[inter_input_row, start_col + j], errors='coerce') or 0.0)
+            _to_float(grid[inter_input_row][start_col + j]) if (start_col + j) < num_cols else 0.0
             for j in range(n)
-        ])
+        ], dtype=float)
     else:
         inter_inputs = Z.sum(axis=0)
 
     VA = np.maximum(X - inter_inputs, 0.0)
 
-    # 투입계수 A 및 레온티에프 역행렬 L = (I - A)^(-1)
     X_safe = np.where(X == 0, 1e-9, X)
     A = Z / X_safe[None, :]
     I = np.eye(n)
@@ -131,8 +239,8 @@ def parse_io_sheet(filepath, sheet_name):
     rows_out = []
     va_rates = []
     for i in range(n):
-        inter_rate = (inter_inputs[i] / X_safe[i]) * 100 if X[i] > 0 else 0.0
-        va_rate = (VA[i] / X_safe[i]) * 100 if X[i] > 0 else 0.0
+        inter_rate = (inter_inputs[i] / X_safe[i]) * 100.0 if X[i] > 0 else 0.0
+        va_rate = (VA[i] / X_safe[i]) * 100.0 if X[i] > 0 else 0.0
         va_rates.append(va_rate)
         rows_out.append({
             "code": codes[i],
@@ -144,7 +252,7 @@ def parse_io_sheet(filepath, sheet_name):
             "vaRate": round(float(va_rate), 2)
         })
 
-    va_arr = np.array(va_rates)
+    va_arr = np.array(va_rates, dtype=float)
     return json.dumps({
         "sheetName": sheet_name,
         "unitNote": unit_note,
@@ -204,8 +312,8 @@ def calc_linkage_effects():
     row_sums = L.sum(axis=1)
     mean_val = L.sum() / n
 
-    backward = col_sums / mean_val  # 영향력계수
-    forward = row_sums / mean_val   # 감응도계수
+    backward = col_sums / mean_val
+    forward = row_sums / mean_val
 
     items = []
     for i in range(n):
@@ -237,7 +345,6 @@ def calc_concentration_stats():
     items = []
 
     for i in range(n):
-        # 투입 구조 (열 기준)
         col = Z[:, i]
         col_sum = col.sum()
         if col_sum > 0:
@@ -247,7 +354,6 @@ def calc_concentration_stats():
         else:
             in_hhi, in_cr3 = 0.0, 0.0
 
-        # 배분 구조 (행 기준)
         row = Z[i, :]
         row_sum = row.sum()
         if row_sum > 0:
@@ -281,7 +387,7 @@ def calc_supply_bottleneck(sector_idx, drop_rate):
     for j in range(n):
         if j == sector_idx:
             continue
-        dep_coeff = float(A[sector_idx, j])  # j산업 생산 1단위당 sector_idx 투입비중
+        dep_coeff = float(A[sector_idx, j])
         if dep_coeff > 0:
             loss = X[j] * dep_coeff * rate
             risk = "고위험" if dep_coeff >= 0.1 else "주의"
