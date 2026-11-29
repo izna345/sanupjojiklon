@@ -3,11 +3,16 @@ importScripts('https://cdn.jsdelivr.net/pyodide/v0.25.1/full/pyodide.js');
 let pyodide = null;
 
 async function initPyodide() {
-  pyodide = await loadPyodide();
-  await pyodide.loadPackage(['numpy', 'pandas', 'openpyxl']);
-  const modelCode = await (await fetch('model.py')).text();
-  pyodide.runPython(modelCode);
-  self.postMessage({ type: 'READY' });
+  try {
+    pyodide = await loadPyodide();
+    // openpyxl 대신 Pyodide 내장 패키지인 numpy, pandas만 로드
+    await pyodide.loadPackage(['numpy', 'pandas']);
+    const modelCode = await (await fetch('model.py')).text();
+    pyodide.runPython(modelCode);
+    self.postMessage({ type: 'READY' });
+  } catch (err) {
+    self.postMessage({ error: 'Pyodide 초기화 실패: ' + err.message });
+  }
 }
 
 initPyodide();
@@ -15,6 +20,9 @@ initPyodide();
 self.onmessage = async (e) => {
   const { type } = e.data;
   try {
+    if (!pyodide) {
+      throw new Error('Pyodide가 아직 초기화되지 않았습니다.');
+    }
     if (type === 'LOAD_EXCEL') {
       const uint8 = new Uint8Array(e.data.buffer);
       pyodide.FS.writeFile('/input.xlsx', uint8);
