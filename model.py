@@ -1,7 +1,8 @@
 import json
+import zipfile
+import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
-import openpyxl
 
 CURRENT_STATE = {
     "codes": [],
@@ -15,12 +16,17 @@ CURRENT_STATE = {
 }
 
 def load_workbook_sheets(filepath):
-    wb = openpyxl.load_workbook(filepath, read_only=True)
-    # 대분류, 중분류, 소분류, 기본부문 등 실제 데이터 시트 필터링
-    sheets = [s for s in wb.sheetnames if not s.startswith('_')]
-    wb.close()
+    sheets = []
+    with zipfile.ZipFile(filepath, 'r') as zf:
+        xml_content = zf.read('xl/workbook.xml')
+        root = ET.fromstring(xml_content)
+        for elem in root.iter():
+            if elem.tag.endswith('sheet'):
+                name = elem.attrib.get('name')
+                if name and not name.startswith('_'):
+                    sheets.append(name)
     return json.dumps({"sheets": sheets})
-
+    
 def parse_io_sheet(filepath, sheet_name):
     df_raw = pd.read_excel(filepath, sheet_name=sheet_name, header=None)
 
