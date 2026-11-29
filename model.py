@@ -7,12 +7,12 @@ import numpy as np
 CURRENT_STATE = {
     "codes": [],
     "names": [],
-    "Z": None,          # 중간투입 행렬 (n x n)
-    "X": None,          # 총산출액 벡터 (n,)
-    "VA": None,         # 부가가치 벡터 (n,)
-    "A": None,          # 투입계수 행렬
-    "L": None,          # 레온티에프 역행렬 (I - A)^(-1)
-    "va_coeff": None    # 부가가치계수 벡터
+    "Z": None,
+    "X": None,
+    "VA": None,
+    "A": None,
+    "L": None,
+    "va_coeff": None
 }
 
 NS = {
@@ -54,10 +54,7 @@ def _get_shared_strings(zf):
         return strings
     root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
     for si in root.findall("main:si", NS):
-        parts = []
-        for t in si.iter(f"{{{NS['main']}}}t"):
-            if t.text:
-                parts.append(t.text)
+        parts = [t.text for t in si.iter(f"{{{NS['main']}}}t") if t.text]
         strings.append("".join(parts))
     return strings
 
@@ -107,20 +104,15 @@ def _read_sheet_grid(zf, sheet_path, shared_strings):
         return []
 
     max_row = max(rows_dict.keys()) + 1
-    grid = []
-    for r in range(max_row):
-        c_map = rows_dict.get(r, {})
-        grid.append([c_map.get(c, "") for c in range(max_col)])
-    return grid
+    return [[rows_dict.get(r, {}).get(c, "") for c in range(max_col)] for r in range(max_row)]
 
 def _to_float(val):
     if isinstance(val, (int, float)):
         return 0.0 if np.isnan(val) else float(val)
     if val is None or str(val).strip() in ("", "-", "nan", "None"):
         return 0.0
-    cleaned = str(val).replace(",", "").strip()
     try:
-        num = float(cleaned)
+        num = float(str(val).replace(",", "").strip())
         return 0.0 if np.isnan(num) else num
     except ValueError:
         return 0.0
@@ -148,7 +140,6 @@ def parse_io_sheet(filepath, sheet_name):
         if len(r) < num_cols:
             r.extend([""] * (num_cols - len(r)))
 
-    # 단위 텍스트 자동 탐지
     unit_note = "십억 원 (명목)"
     for r in range(min(10, num_rows)):
         for c in range(min(10, num_cols)):
@@ -157,7 +148,6 @@ def parse_io_sheet(filepath, sheet_name):
                 unit_note = s.strip()
                 break
 
-    # 헤더 행 및 코드/부문명 열 탐색
     header_row = None
     code_col = 0
     name_col = 1
@@ -224,11 +214,9 @@ def parse_io_sheet(filepath, sheet_name):
         inter_inputs = Z.sum(axis=0)
 
     VA = np.maximum(X - inter_inputs, 0.0)
-
     X_safe = np.where(X == 0, 1e-9, X)
     A = Z / X_safe[None, :]
-    I = np.eye(n)
-    L = np.linalg.inv(I - A)
+    L = np.linalg.inv(np.eye(n) - A)
     va_coeff = VA / X_safe
 
     CURRENT_STATE.update({
@@ -236,8 +224,7 @@ def parse_io_sheet(filepath, sheet_name):
         "VA": VA, "A": A, "L": L, "va_coeff": va_coeff
     })
 
-    rows_out = []
-    va_rates = []
+    rows_out, va_rates = [], []
     for i in range(n):
         inter_rate = (inter_inputs[i] / X_safe[i]) * 100.0 if X[i] > 0 else 0.0
         va_rate = (VA[i] / X_safe[i]) * 100.0 if X[i] > 0 else 0.0
@@ -268,7 +255,6 @@ def parse_io_sheet(filepath, sheet_name):
         }
     })
 
-# 응용 1: 최종수요 파급효과 시뮬레이션
 def calc_demand_shock(sector_idx, amount):
     L = CURRENT_STATE["L"]
     va_coeff = CURRENT_STATE["va_coeff"]
@@ -283,14 +269,12 @@ def calc_demand_shock(sector_idx, amount):
     total_prod = float(dX.sum())
     total_va = float(dVA.sum())
 
-    impacts = []
-    for i in range(n):
-        impacts.append({
-            "name": names[i],
-            "prodImpact": float(dX[i]),
-            "share": float((dX[i] / total_prod) * 100) if total_prod > 0 else 0.0,
-            "vaImpact": float(dVA[i])
-        })
+    impacts = [{
+        "name": names[i],
+        "prodImpact": float(dX[i]),
+        "share": float((dX[i] / total_prod) * 100) if total_prod > 0 else 0.0,
+        "vaImpact": float(dVA[i])
+    } for i in range(n)]
     impacts.sort(key=lambda x: x["prodImpact"], reverse=True)
 
     return json.dumps({
@@ -301,19 +285,15 @@ def calc_demand_shock(sector_idx, amount):
         "topImpacts": impacts
     })
 
-# 응용 2: 전·후방 연쇄효과 및 4분면 분류
 def calc_linkage_effects():
     L = CURRENT_STATE["L"]
     codes = CURRENT_STATE["codes"]
     names = CURRENT_STATE["names"]
     n = len(names)
 
-    col_sums = L.sum(axis=0)
-    row_sums = L.sum(axis=1)
     mean_val = L.sum() / n
-
-    backward = col_sums / mean_val
-    forward = row_sums / mean_val
+    backward = L.sum(axis=0) / mean_val
+    forward = L.sum(axis=1) / mean_val
 
     items = []
     for i in range(n):
@@ -337,7 +317,6 @@ def calc_linkage_effects():
 
     return json.dumps({"items": items})
 
-# 응용 3: 산업별 투입·배분 집중도 통계 (HHI, CR3)
 def calc_concentration_stats():
     Z = CURRENT_STATE["Z"]
     names = CURRENT_STATE["names"]
@@ -375,7 +354,6 @@ def calc_concentration_stats():
 
     return json.dumps({"items": items})
 
-# 응용 4: 공급망 병목(Bottleneck) 연쇄 차질 분석
 def calc_supply_bottleneck(sector_idx, drop_rate):
     A = CURRENT_STATE["A"]
     X = CURRENT_STATE["X"]
